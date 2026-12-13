@@ -536,7 +536,7 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
   </div>;
 }
 
-function IntegratedAnalysisPanel({ date, startTime, endTime }) {
+function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
   const [rawSeriesMap, setRawSeriesMap] = useState({});
   const [inmetPerformancePct, setInmetPerformancePct] = useState(80);
   const [inmetFactorInput, setInmetFactorInput] = useState("0.80");
@@ -563,11 +563,21 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
   async function loadIntegrated() {
     setStatus("Carregando temperaturas, FoxESS e INMET...");
     try {
+      // Cada fonte responde independentemente. Uma falha FoxESS não esconde a referência INMET.
+      const loadJson = async (url) => {
+        try {
+          const response = await fetch(url);
+          const data = await response.json();
+          return data && typeof data === "object" ? data : { ok: false, error: "resposta_invalida" };
+        } catch (error) {
+          return { ok: false, error: error.message || "falha_de_rede" };
+        }
+      };
       const [temps, fox, inmet, energy] = await Promise.all([
-        fetch("/api/history?start=" + date + "&end=" + date + "&limit=5000").then((r) => r.json()),
-        fetch("/api/history?source=foxess-history&date=" + date + "&startTime=05:00&endTime=19:30").then((r) => r.json()),
-        fetch("/api/history?source=inmet&date=" + date + "&modulePowerW=610").then((r) => r.json()),
-        fetch("/api/history?source=foxess-energy-day&date=" + date + "&startTime=" + startTime + "&endTime=" + endTime).then((r) => r.json())
+        loadJson("/api/history?start=" + date + "&end=" + date + "&limit=5000"),
+        loadJson("/api/history?source=foxess-history&date=" + date + "&startTime=05:00&endTime=19:30"),
+        loadJson("/api/history?source=inmet&date=" + date + "&modulePowerW=610"),
+        loadJson("/api/history?source=foxess-energy-day&date=" + date + "&startTime=" + startTime + "&endTime=" + endTime)
       ]);
 
       const map = {};
@@ -649,6 +659,9 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       if (!temps.ok) warnings.push("temperaturas indisponíveis");
       if (!fox.ok) warnings.push("FoxESS: " + (fox.message || fox.error || "indisponível"));
       else if (!fox.pointCount) warnings.push("FoxESS: consulta histórica respondeu sem pontos");
+      if (inmet.ok && !map.estimatedModulePower?.length) {
+        warnings.push("INMET: temperatura disponível, mas sem leituras de radiação nesta data");
+      }
       if (!inmet.ok) {
         const inmetMsg = inmet.error === "inmet_token_required"
           ? "INMET: dados horários exigem token oficial"
@@ -750,6 +763,19 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       border: "1px solid " + theme.border, borderRadius: 12, padding: 12,
       background: "rgba(124,58,237,.07)", marginTop: 12
     }}>
+      {(!inmetInfo || inmetInfo.radiationHours === 0) && <div style={{
+        border: "1px solid " + theme.warning, borderRadius: 9,
+        padding: 11, marginBottom: 11, background: "rgba(245,158,11,.08)"
+      }}>
+        <b style={{ fontSize: 12 }}>A referência INMET não possui radiação disponível em {date.split("-").reverse().join("/")}.</b>
+        <div style={{ color: theme.muted, fontSize: 10.5, marginTop: 5 }}>
+          O histórico importado cobre 15/05 a 12/12/2026. Dias posteriores exigem atualização dos registros
+          ou credencial oficial da API INMET. A ausência da curva não significa geração nula.
+        </div>
+        {onSelectDate && <button type="button" onClick={() => onSelectDate("2026-12-12")} style={{
+          ...secondaryButton, marginTop: 9
+        }}>Mostrar último dia INMET disponível (12/12)</button>}
+      </div>}
       <div style={{ display: "flex", gap: 12, justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
         <div>
           <b style={{ fontSize: 12 }}>Referência INMET A514 · um módulo de 610 W</b>
@@ -1729,7 +1755,7 @@ export default function GraficosTemperatura() {
       </div>
     </section>
 
-    <IntegratedAnalysisPanel date={date} startTime={startTime} endTime={endTime} />
+    <IntegratedAnalysisPanel date={date} startTime={startTime} endTime={endTime} onSelectDate={setDate} />
 
     <EnergyAggregationPanel />
 
