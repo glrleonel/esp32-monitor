@@ -1057,11 +1057,13 @@ function EnergyBarChart({ rows, selectedPVKeys, fileName }) {
     pv1Power: "#7c3aed",
     pv2Power: "#0284c7",
     pv3Power: "#16a34a",
-    pv4Power: "#ea580c"
+    pv4Power: "#ea580c",
+    inmetEnergy: "#dc2626"
   };
+  const seriesLabel = (key) => key === "inmetEnergy" ? "INMET 610 W" : key.replace("Power", "").toUpperCase();
 
   if (!rows.length) return <p style={{ color: theme.muted }}>Carregue um período para visualizar o gráfico.</p>;
-  if (!keys.length) return <p style={{ color: theme.warning }}>Selecione pelo menos um módulo.</p>;
+  if (!keys.length) return <p style={{ color: theme.warning }}>Selecione pelo menos uma série.</p>;
 
   const width = 1120;
   const height = 520;
@@ -1138,6 +1140,7 @@ function EnergyBarChart({ rows, selectedPVKeys, fileName }) {
         const groupX = left + rowIndex * groupWidth + gap;
         return <g key={row.key || row.label || rowIndex}>
           {keys.map((key, keyIndex) => {
+            if (row[key] === null || row[key] === undefined) return null;
             const value = Number(row[key] || 0);
             const x = groupX + keyIndex * (barWidth + 1.5);
             const yy = y(value);
@@ -1169,7 +1172,7 @@ function EnergyBarChart({ rows, selectedPVKeys, fileName }) {
       {keys.map((key, i) => <g key={"legend-" + key}>
         <rect x={left + i * 125} y={height - 44} width="12" height="12" rx="2" fill={colors[key]} />
         <text x={left + 18 + i * 125} y={height - 34} fontSize="11" fill="#374151">
-          {key.replace("Power", "").toUpperCase()}
+          {seriesLabel(key)}
         </text>
       </g>)}
 
@@ -1180,7 +1183,7 @@ function EnergyBarChart({ rows, selectedPVKeys, fileName }) {
         {keys.map((key, i) => <g key={"tip-" + key}>
           <circle cx={tooltipX + 14} cy={top + 54 + i * 21} r="3.5" fill={colors[key]} />
           <text x={tooltipX + 24} y={top + 58 + i * 21} fill="#374151" fontSize="10.5">
-            {key.replace("Power", "").toUpperCase()}: {Number(hover[key] || 0).toFixed(3)} kWh
+            {seriesLabel(key)}: {hover[key] == null ? "sem dados" : Number(hover[key]).toFixed(3) + " kWh"}
           </text>
         </g>)}
       </g>}
@@ -1209,8 +1212,15 @@ function EnergyAggregationPanel() {
   const [year, setYear] = useState(String(currentYear));
   const [cutStart, setCutStart] = useState("05:30");
   const [cutEnd, setCutEnd] = useState("18:30");
-  const [selectedPVKeys, setSelectedPVKeys] = useState(["pv1Power","pv2Power","pv3Power","pv4Power"]);
-  const [rows, setRows] = useState([]);
+  const [selectedPVKeys, setSelectedPVKeys] = useState(["pv1Power","pv2Power","pv3Power","pv4Power","inmetEnergy"]);
+  const [inmetYieldPct, setInmetYieldPct] = useState(80);
+  const [inmetYieldInput, setInmetYieldInput] = useState("0.80");
+  const [inmetCoverage, setInmetCoverage] = useState("");
+  const [baseRows, setBaseRows] = useState([]);
+  const rows = useMemo(() => baseRows.map((row) => ({
+    ...row,
+    inmetEnergy: row.inmetBaseKwh == null ? null : row.inmetBaseKwh * inmetYieldPct / 100
+  })), [baseRows, inmetYieldPct]);
   const [status, setStatus] = useState("Selecione o período e clique em Carregar gráfico.");
   const [loading, setLoading] = useState(false);
   const [calibrationInfo, setCalibrationInfo] = useState(null);
@@ -1221,6 +1231,22 @@ function EnergyAggregationPanel() {
     );
   }
 
+  async function fetchInmetEnergy(start, end) {
+    try {
+      const query = new URLSearchParams({
+        source: "inmet-energy", start, end, startTime: cutStart, endTime: cutEnd
+      });
+      const response = await fetch("/api/history?" + query.toString());
+      const data = await response.json();
+      return data.ok ? data : { ok: false, error: data.error || "INMET indisponível" };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  }
+
+  const foxessAvailable = (item) => item?.ok !== false && Number(item?.pointCount || 0) > 0 &&
+    ["pv1Power","pv2Power","pv3Power","pv4Power"].some((key) => Number(item?.totals?.[key] || 0) > 0);
+
   async function loadBars() {
     if (analysisTimeToMinutes(cutEnd) <= analysisTimeToMinutes(cutStart)) {
       setStatus("A hora final deve ser posterior à hora inicial.");
@@ -1228,12 +1254,17 @@ function EnergyAggregationPanel() {
     }
 
     setLoading(true);
-    setRows([]);
+    setBaseRows([]);
+    setInmetCoverage("");
 
     try {
       if (mode === "day") {
         setStatus("Carregando geração horária...");
-        const result = await fetchEnergyDayCached(day, cutStart, cutEnd);
+        const [result, inmet] = await Promise.all([
+          fetchEnergyDayCached(day, cutStart, cutEnd),
+          fetchInmetEnergy(day, day)
+        ]);
+        const inmetByHour = new Map((inmet.data?.[0]?.hourly || []).map((item) => [item.start, item]));
         const hourlyRows = (result.hourly || []).map((item) => ({
           key: item.start,
           label: item.label,
@@ -1241,9 +1272,13 @@ function EnergyAggregationPanel() {
           pv1Power: Number(item.pv1Power || 0),
           pv2Power: Number(item.pv2Power || 0),
           pv3Power: Number(item.pv3Power || 0),
-          pv4Power: Number(item.pv4Power || 0)
+          pv4Power: Number(item.pv4Power || 0),
+          inmetBaseKwh: inmetByHour.get(item.start)?.baseEnergyKwh ?? null
         }));
-        setRows(hourlyRows);
+        setBaseRows(hourlyRows);
+        setInmetCoverage(inmet.ok
+          ? "Referência INMET baseada nas horas com radiação registrada; lacunas são mostradas sem barra."
+          : "INMET não disponível: " + (inmet.error || "sem dados"));
         setCalibrationInfo(result.correction || null);
         setStatus(
           hourlyRows.length
@@ -1265,6 +1300,7 @@ function EnergyAggregationPanel() {
 
       setStatus("Carregando 0 de " + usableDates.length + " dias...");
 
+      const inmetPromise = fetchInmetEnergy(usableDates[0], usableDates[usableDates.length - 1]);
       const daily = await mapWithConcurrency(
         usableDates,
         5,
@@ -1272,6 +1308,15 @@ function EnergyAggregationPanel() {
         (done, total) => setStatus("Carregando " + done + " de " + total + " dias...")
       );
 
+      const inmet = await inmetPromise;
+      const inmetByDate = new Map((inmet.data || []).map((item) => [item.date, item]));
+      const inmetAvailableDates = usableDates.filter((date, index) => {
+        const record = inmetByDate.get(date);
+        return foxessAvailable(daily[index]) && record && record.baseEnergyKwh != null;
+      }).length;
+      setInmetCoverage(inmet.ok
+        ? "Comparação INMET apenas em " + inmetAvailableDates + " dia(s) com registros FoxESS e radiação disponíveis; nenhum dado ausente é tratado como geração zero."
+        : "INMET indisponível: " + (inmet.error || "sem dados"));
       if (mode === "month") {
         const monthRows = daily.map((item, index) => ({
           key: usableDates[index],
@@ -1280,9 +1325,10 @@ function EnergyAggregationPanel() {
           pv1Power: item.ok === false ? 0 : Number(item.totals?.pv1Power || 0),
           pv2Power: item.ok === false ? 0 : Number(item.totals?.pv2Power || 0),
           pv3Power: item.ok === false ? 0 : Number(item.totals?.pv3Power || 0),
-          pv4Power: item.ok === false ? 0 : Number(item.totals?.pv4Power || 0)
+          pv4Power: item.ok === false ? 0 : Number(item.totals?.pv4Power || 0),
+          inmetBaseKwh: foxessAvailable(item) ? inmetByDate.get(usableDates[index])?.baseEnergyKwh ?? null : null
         }));
-        setRows(monthRows);
+        setBaseRows(monthRows);
         const failed = daily.filter((item) => item.ok === false).length;
         setStatus(
           "Geração diária de " + month + ", considerando somente " + cutStart + " a " + cutEnd +
@@ -1295,7 +1341,8 @@ function EnergyAggregationPanel() {
         key: String(i + 1).padStart(2, "0"),
         label: ["Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"][i],
         fullLabel: ["Janeiro","Fevereiro","Março","Abril","Maio","Junho","Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"][i] + " de " + year,
-        pv1Power: 0, pv2Power: 0, pv3Power: 0, pv4Power: 0
+        pv1Power: 0, pv2Power: 0, pv3Power: 0, pv4Power: 0,
+        inmetBaseKwh: null
       }));
 
       daily.forEach((item, index) => {
@@ -1304,9 +1351,14 @@ function EnergyAggregationPanel() {
         ["pv1Power","pv2Power","pv3Power","pv4Power"].forEach((key) => {
           monthRows[monthIndex][key] += Number(item.totals?.[key] || 0);
         });
+        const reference = inmetByDate.get(usableDates[index]);
+        if (foxessAvailable(item) && reference?.baseEnergyKwh != null) {
+          monthRows[monthIndex].inmetBaseKwh =
+            (monthRows[monthIndex].inmetBaseKwh || 0) + reference.baseEnergyKwh;
+        }
       });
 
-      setRows(monthRows);
+      setBaseRows(monthRows);
       const failed = daily.filter((item) => item.ok === false).length;
       setStatus(
         "Geração mensal de " + year + ", somando em cada dia apenas " + cutStart + " a " + cutEnd +
@@ -1323,10 +1375,10 @@ function EnergyAggregationPanel() {
     key,
     energy: rows.reduce((sum, row) => sum + Number(row[key] || 0), 0)
   }));
-  const grandTotal = totals.reduce((sum, item) => sum + item.energy, 0);
+  const grandTotal = totals.filter((item) => item.key !== "inmetEnergy").reduce((sum, item) => sum + item.energy, 0);
   const selectedPeriodLabel = mode === "day" ? day : mode === "month" ? month : year;
   const energyFileName =
-    "energia_modulos_" + mode + "_" + selectedPeriodLabel + "_" +
+    "energia_modulos_INMET_" + mode + "_" + selectedPeriodLabel + "_" +
     cutStart.replace(":", "") + "_" + cutEnd.replace(":", "");
 
   return <section className="no-print" style={{
@@ -1341,7 +1393,8 @@ function EnergyAggregationPanel() {
       <h2 style={{ margin: "5px 0 6px", fontSize: 22 }}>Gráfico de barras da geração integrada</h2>
       <p style={{ margin: 0, color: theme.muted, fontSize: 11 }}>
         No modo dia, as barras mostram energia hora a hora. No modo mês, mostram dia a dia. No modo ano, mostram mês a mês.
-        O corte horário é aplicado separadamente a todos os dias antes da soma.
+        O corte horário é aplicado separadamente a todos os dias antes da soma. A referência INMET corresponde
+        à energia estimada de um único módulo nominal de 610 W, não à soma dos quatro módulos.
       </p>
     </div>
 
@@ -1381,7 +1434,8 @@ function EnergyAggregationPanel() {
         ["pv1Power","PV1"],
         ["pv2Power","PV2"],
         ["pv3Power","PV3"],
-        ["pv4Power","PV4"]
+        ["pv4Power","PV4"],
+        ["inmetEnergy","INMET 610 W"]
       ].map(([key,label]) => {
         const active = selectedPVKeys.includes(key);
         return <button type="button" key={key} onClick={() => togglePV(key)} style={{
@@ -1399,6 +1453,40 @@ function EnergyAggregationPanel() {
       <button type="button" onClick={loadBars} disabled={loading || !selectedPVKeys.length} style={primaryButton}>
         {loading ? "Carregando..." : "Carregar gráfico"}
       </button>
+    </div>
+
+    <div style={{ border: "1px solid " + theme.border, borderRadius: 12,
+      padding: 12, marginTop: 12, background: "rgba(124,58,237,.07)" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", justifyContent: "space-between" }}>
+        <div>
+          <b style={{ fontSize: 12 }}>Energia de referência INMET · 610 W</b>
+          <div style={{ color: theme.muted, fontSize: 10, marginTop: 4 }}>
+            Rendimento global ajustável. Altera apenas as barras INMET; geração FoxESS inalterada.
+          </div>
+        </div>
+        <label style={{ fontSize: 11 }}>Rendimento (0 a 1)
+          <input aria-label="Rendimento da energia de referência INMET" type="text" inputMode="decimal"
+            value={inmetYieldInput}
+            onChange={(ev) => {
+              const raw = ev.target.value;
+              setInmetYieldInput(raw);
+              const number = Number(raw.replace(",", "."));
+              if (raw.trim() !== "" && Number.isFinite(number) && number >= 0 && number <= 1) {
+                setInmetYieldPct(Math.round(number * 100));
+              }
+            }}
+            style={{ ...inputStyle, width: 90, marginLeft: 8 }}
+          />
+        </label>
+      </div>
+      <input aria-label="Ajustar rendimento INMET" type="range" min="40" max="100" step="1"
+        value={inmetYieldPct}
+        onChange={(ev) => { const n = Number(ev.target.value); setInmetYieldPct(n); setInmetYieldInput((n / 100).toFixed(2)); }}
+        style={{ width: "100%", marginTop: 10, accentColor: theme.primary }} />
+      <div style={{ fontSize: 10, color: theme.muted, marginTop: 5 }}>
+        {inmetYieldPct}% · HSP horizontal × 0,610 kWp × rendimento
+      </div>
+      {inmetCoverage && <div style={{ fontSize: 10.5, color: theme.muted, marginTop: 7 }}>{inmetCoverage}</div>}
     </div>
 
     <p style={{ color: theme.muted, fontSize: 10.5, marginTop: 10 }}>{status}</p>
@@ -1421,10 +1509,14 @@ function EnergyAggregationPanel() {
       {totals.map((item) => <div key={item.key} style={{
         border: "1px solid " + theme.border, borderRadius: 10, padding: 10, background: "rgba(255,255,255,.025)"
       }}>
-        <div style={{ color: theme.muted, fontSize: 10 }}>{item.key.replace("Power","").toUpperCase()} · total no recorte</div>
-        <div style={{ fontSize: 18, fontWeight: 800, marginTop: 3 }}>{item.energy.toFixed(3)} kWh</div>
         <div style={{ color: theme.muted, fontSize: 10 }}>
-          {grandTotal > 0 ? ((item.energy / grandTotal) * 100).toFixed(1) + "% da soma dos módulos exibidos" : "-"}
+          {item.key === "inmetEnergy" ? "INMET 610 W · referência no recorte" : item.key.replace("Power","").toUpperCase() + " · total no recorte"}
+        </div>
+        <div style={{ fontSize: 18, fontWeight: 800, marginTop: 3 }}>{item.key === "inmetEnergy" && !rows.some((r) => r.inmetEnergy != null) ? "Sem dados" : item.energy.toFixed(3) + " kWh"}</div>
+        <div style={{ color: theme.muted, fontSize: 10 }}>
+          {item.key === "inmetEnergy"
+            ? "Referência por módulo; não integra a soma de PV1–PV4"
+            : grandTotal > 0 ? ((item.energy / grandTotal) * 100).toFixed(1) + "% da soma dos módulos exibidos" : "-"}
         </div>
       </div>)}
     </div>}
