@@ -662,7 +662,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       if (!temps.ok) warnings.push("temperaturas indisponíveis");
       if (!fox.ok) warnings.push("FoxESS: " + (fox.message || fox.error || "indisponível"));
       else if (!fox.pointCount) warnings.push("FoxESS: consulta histórica respondeu sem pontos");
-      if (inmet.ok && !map.estimatedModulePower?.length) {
+      if (inmet.ok && !map.irradiance?.length) {
         warnings.push("INMET: temperatura disponível, mas sem leituras de radiação nesta data");
       }
       if (!inmet.ok) {
