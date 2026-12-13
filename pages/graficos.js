@@ -539,6 +539,7 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
 function IntegratedAnalysisPanel({ date, startTime, endTime }) {
   const [rawSeriesMap, setRawSeriesMap] = useState({});
   const [inmetPerformancePct, setInmetPerformancePct] = useState(80);
+  const [inmetFactorInput, setInmetFactorInput] = useState("0.80");
   const [inmetInfo, setInmetInfo] = useState(null);
 
   // O rendimento é aplicado somente à referência teórica INMET de um módulo
@@ -551,7 +552,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
     adjusted.estimatedEnergyInt = cumulativeInmetHourlyEnergy(adjusted.estimatedModulePower);
     return adjusted;
   }, [rawSeriesMap, inmetPerformancePct]);
-  const [selected, setSelected] = useState(["pv1Power", "pv2Power", "pv3Power", "pv4Power"]);
+  const [selected, setSelected] = useState(["pv1Power", "pv2Power", "pv3Power", "pv4Power", "estimatedModulePower"]);
   const [scaleMode, setScaleMode] = useState("real");
   const [compareA, setCompareA] = useState("pv1Power");
   const [compareB, setCompareB] = useState("pv2Power");
@@ -759,12 +760,16 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
         </div>
         <label style={{ fontSize: 11, display: "flex", alignItems: "center", gap: 7 }}>
           Rendimento (0 a 1)
-          <input type="number" min="0" max="1" step="0.01"
+          <input type="text" inputMode="decimal"
             aria-label="Rendimento global da referência INMET"
-            value={(inmetPerformancePct / 100).toFixed(2)}
+            value={inmetFactorInput}
             onChange={(e) => {
-              const n = Number(e.target.value.replace(",", "."));
-              if (Number.isFinite(n)) setInmetPerformancePct(Math.min(100, Math.max(0, Math.round(n * 100))));
+              const raw = e.target.value;
+              setInmetFactorInput(raw);
+              const n = Number(raw.replace(",", "."));
+              if (raw.trim() !== "" && Number.isFinite(n) && n >= 0 && n <= 1) {
+                setInmetPerformancePct(Math.round(n * 100));
+              }
             }}
             style={{ ...inputStyle, width: 90 }}
           />
@@ -773,7 +778,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       <input type="range" min="40" max="100" step="1"
         aria-label="Ajustar rendimento da referência INMET"
         value={inmetPerformancePct}
-        onChange={(e) => setInmetPerformancePct(Number(e.target.value))}
+        onChange={(e) => { const n = Number(e.target.value); setInmetPerformancePct(n); setInmetFactorInput((n / 100).toFixed(2)); }}
         style={{ width: "100%", accentColor: theme.primary, marginTop: 10 }}
       />
       <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontSize: 10.5, color: theme.muted }}>
