@@ -922,7 +922,7 @@ async function fetchInmetDay(date) {
 
 
 function historicalInmetRowsForLocalDate(localDate, modulePowerW) {
-  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(localDate)) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(localDate)) return null;
   const localStartUTC = Date.parse(localDate + "T00:00:00Z");
   if (!Number.isFinite(localStartUTC)) return null;
   const followingUTCDate = new Date(localStartUTC + 86400000).toISOString().slice(0, 10);
