@@ -1026,6 +1026,92 @@ async function handleInmet(req, res) {
   }
 }
 
+
+function inmetHistoricalEnergyRange(req, res) {
+  const start = String(req.query.start || req.query.date || "");
+  const end = String(req.query.end || start);
+  const startTime = String(req.query.startTime || "05:30");
+  const endTime = String(req.query.endTime || "18:30");
+  const modulePowerW = 610; // Referência de UM módulo, nunca soma de PV1-PV4.
+  const validDate = /^\d{4}-\d{2}-\d{2}$/;
+  const validTime = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!validDate.test(start) || !validDate.test(end) || !validTime.test(startTime) || !validTime.test(endTime)) {
+    return res.status(400).json({ ok: false, error: "Datas AAAA-MM-DD e horários HH:mm são obrigatórios." });
+  }
+  const daysBetween = Math.round((Date.parse(end + "T00:00:00Z") - Date.parse(start + "T00:00:00Z")) / 86400000);
+  if (!Number.isFinite(daysBetween) || daysBetween < 0 || daysBetween > 370) {
+    return res.status(400).json({ ok: false, error: "Intervalo permitido: até 371 dias consecutivos." });
+  }
+  const fromMinutes = Number(startTime.slice(0,2)) * 60 + Number(startTime.slice(3));
+  const toMinutes = Number(endTime.slice(0,2)) * 60 + Number(endTime.slice(3));
+  if (toMinutes <= fromMinutes) {
+    return res.status(400).json({ ok: false, error: "A hora final deve ser posterior à inicial." });
+  }
+
+  const dates = Array.from({ length: daysBetween + 1 }, (_, index) =>
+    new Date(Date.parse(start + "T00:00:00Z") + index * 86400000).toISOString().slice(0, 10)
+  );
+  const data = dates.map((date) => {
+    const from = localDateTimeMs(date, startTime);
+    const to = localDateTimeMs(date, endTime);
+    const samples = [];
+    const followingUtcDate = new Date(Date.parse(date + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+    for (const utcDate of [date, followingUtcDate]) {
+      const hours = INMET_HISTORICAL_A514.days[utcDate];
+      if (!Array.isArray(hours)) continue;
+      for (let hour = 0; hour < 24; hour++) {
+        const measure = hours[hour];
+        if (!Array.isArray(measure)) continue;
+        const rad = measure[1];
+        if (!Number.isFinite(rad) || rad < 0) continue;
+        const endMs = Date.parse(utcDate + "T" + String(hour).padStart(2, "0") + ":00:00Z");
+        samples.push({ start: endMs - 3600000, end: endMs, energyKwh: (rad / 3600) * (modulePowerW / 1000) });
+      }
+    }
+    const hourly = [];
+    let cursor = from;
+    while (cursor < to) {
+      const local = new Date(cursor - 3 * 3600000);
+      const nextHourLocalUtc = Date.UTC(
+        local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), local.getUTCHours() + 1, 0, 0, 0
+      );
+      const nextHour = nextHourLocalUtc + 3 * 3600000;
+      const bucketEnd = Math.min(nextHour, to);
+      let energy = 0;
+      let observedMinutes = 0;
+      for (const sample of samples) {
+        const overlap = Math.max(0, Math.min(bucketEnd, sample.end) - Math.max(cursor, sample.start));
+        if (overlap <= 0) continue;
+        energy += sample.energyKwh * overlap / 3600000;
+        observedMinutes += overlap / 60000;
+      }
+      hourly.push({
+        start: cursor,
+        end: bucketEnd,
+        label: String(local.getUTCHours()).padStart(2, "0") + ":00",
+        baseEnergyKwh: observedMinutes > 0 ? energy : null,
+        observedMinutes,
+        expectedMinutes: (bucketEnd - cursor) / 60000
+      });
+      cursor = bucketEnd;
+    }
+    const observedMinutes = hourly.reduce((sum, p) => sum + p.observedMinutes, 0);
+    return {
+      date,
+      baseEnergyKwh: observedMinutes > 0 ? hourly.reduce((sum, p) => sum + (p.baseEnergyKwh || 0), 0) : null,
+      observedMinutes,
+      expectedMinutes: (to - from) / 60000,
+      hourly: dates.length === 1 ? hourly : undefined
+    };
+  });
+  return res.status(200).json({
+    ok: true, station: INMET_STATION, source: "historical_csv",
+    modulePowerW, performanceDefault: 0.8, start, end, startTime, endTime,
+    note: "Energia horizontal de referência para UM módulo de 610 W. Valores sem medições são nulos. Rendimento deve ser aplicado na interface, sem ajuste da FoxESS.",
+    data
+  });
+}
+
 module.exports = async function handler(req, res) {
   try {
     const source = req.query.source || "temperatures";
@@ -1047,6 +1133,9 @@ module.exports = async function handler(req, res) {
     }
     if (source === "foxess-integration-audit") {
       return await handleFoxessIntegrationAudit(req, res);
+    }
+    if (source === "inmet-energy") {
+      return inmetHistoricalEnergyRange(req, res);
     }
     if (source === "inmet") {
       return await handleInmet(req, res);
