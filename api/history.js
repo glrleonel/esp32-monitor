@@ -3,6 +3,7 @@ const crypto = require("crypto");
 const FOXESS_BASE_URL = "https://www.foxesscloud.com";
 const INMET_STATION = "A514";
 const DEFAULT_MODULE_POWER_W = 610;
+const INMET_HISTORICAL_A514 = require("../data/inmet-a514-2026.json");
 
 const FOXESS_VARIABLES = [
   "pvPower",
@@ -919,12 +920,66 @@ async function fetchInmetDay(date) {
   );
 }
 
+
+function historicalInmetRowsForLocalDate(localDate, modulePowerW) {
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(localDate)) return null;
+  const localStartUTC = Date.parse(localDate + "T00:00:00Z");
+  if (!Number.isFinite(localStartUTC)) return null;
+  const followingUTCDate = new Date(localStartUTC + 86400000).toISOString().slice(0, 10);
+  const utcDates = [localDate, followingUTCDate];
+  const rows = [];
+
+  // A estação registra em UTC; selecionar rigorosamente o dia civil brasileiro.
+  for (const utcDate of utcDates) {
+    const hourly = INMET_HISTORICAL_A514.days[utcDate];
+    if (!Array.isArray(hourly)) continue;
+    for (let hour = 0; hour < hourly.length; hour += 1) {
+      const sample = hourly[hour];
+      if (!Array.isArray(sample)) continue;
+      const timestamp = Date.parse(utcDate + "T" + String(hour).padStart(2, "0") + ":00:00Z");
+      const sampleLocalDate = new Date(timestamp).toLocaleDateString("en-CA", {
+        timeZone: "America/Sao_Paulo",
+        year: "numeric", month: "2-digit", day: "2-digit"
+      });
+      if (sampleLocalDate !== localDate) continue;
+      const airTemperatureC = Number.isFinite(sample[0]) ? sample[0] : null;
+      const radiationKjM2 = Number.isFinite(sample[1]) ? sample[1] : null;
+      const irradianceWm2 = radiationKjM2 === null ? null : radiationKjM2 / 3.6;
+      // Potência média para cada hora; rendimento é aplicado no navegador.
+      const estimatedModulePowerKw = irradianceWm2 === null
+        ? null : (modulePowerW / 1000) * (irradianceWm2 / 1000);
+
+      rows.push({
+        timestamp, time: new Date(timestamp).toISOString(),
+        radiationKjM2, irradianceWm2, airTemperatureC, estimatedModulePowerKw
+      });
+    }
+  }
+  return rows.length ? rows.sort((a,b) => a.timestamp - b.timestamp) : null;
+}
+
 async function handleInmet(req, res) {
   const date = req.query.date;
   const modulePowerW = Math.max(1, Number(req.query.modulePowerW || DEFAULT_MODULE_POWER_W));
 
   if (!date) {
     return res.status(400).json({ ok: false, error: "Informe date=AAAA-MM-DD." });
+  }
+
+  const historicalRows = historicalInmetRowsForLocalDate(date, modulePowerW);
+  if (historicalRows) {
+    const radiationValidHours = historicalRows.filter((r) => r.radiationKjM2 !== null).length;
+    return res.status(200).json({
+      ok: true,
+      source: "historical_csv",
+      station: INMET_STATION,
+      date,
+      modulePowerW,
+      radiationValidHours,
+      temperatureValidHours: historicalRows.filter((r) => r.airTemperatureC !== null).length,
+      note: "Histórico INMET A514 fornecido em CSV (maio a dezembro de 2026). Horas em UTC convertidas para o dia local de São João del-Rei. Irradiância média horária estimada a partir da radiação global horizontal; lacunas permanecem nulas.",
+      rows: historicalRows,
+    });
   }
 
   try {
