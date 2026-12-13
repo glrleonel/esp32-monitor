@@ -225,6 +225,16 @@ function cumulativeIntegral(points, maxGapMinutes = 30) {
   });
 }
 
+// Cada valor INMET corresponde à energia de uma hora (potência média de 1 h).
+// Somar as parcelas horárias evita a aproximação por trapézios na integração.
+function cumulativeInmetHourlyEnergy(points) {
+  let total = 0;
+  return [...(points || [])].sort((a,b) => a.timestamp - b.timestamp).map((p) => {
+    total += Number(p.value) || 0;
+    return { timestamp: p.timestamp, time: p.time, value: total };
+  });
+}
+
 function nearestValue(points, timestamp, maxGapMinutes = 35) {
   if (!points?.length) return null;
   let best = null;
@@ -527,7 +537,20 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
 }
 
 function IntegratedAnalysisPanel({ date, startTime, endTime }) {
-  const [seriesMap, setSeriesMap] = useState({});
+  const [rawSeriesMap, setRawSeriesMap] = useState({});
+  const [inmetPerformancePct, setInmetPerformancePct] = useState(80);
+  const [inmetInfo, setInmetInfo] = useState(null);
+
+  // O rendimento é aplicado somente à referência teórica INMET de um módulo
+  // de 610 W. Todos os dados medidos pela FoxESS continuam intactos.
+  const seriesMap = useMemo(() => {
+    const adjusted = { ...rawSeriesMap };
+    adjusted.estimatedModulePower = (rawSeriesMap.estimatedModulePower || []).map((p) => ({
+      ...p, value: Number(p.value) * inmetPerformancePct / 100
+    }));
+    adjusted.estimatedEnergyInt = cumulativeInmetHourlyEnergy(adjusted.estimatedModulePower);
+    return adjusted;
+  }, [rawSeriesMap, inmetPerformancePct]);
   const [selected, setSelected] = useState(["pv1Power", "pv2Power", "pv3Power", "pv4Power"]);
   const [scaleMode, setScaleMode] = useState("real");
   const [compareA, setCompareA] = useState("pv1Power");
@@ -573,15 +596,22 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       }
 
       if (inmet.ok) {
+        setInmetInfo({
+          source: inmet.source || "api",
+          temperatureHours: (inmet.rows || []).filter((r) => r.airTemperatureC != null).length,
+          radiationHours: (inmet.rows || []).filter((r) => r.irradianceWm2 != null).length,
+        });
         map.irradiance = (inmet.rows || [])
-          .filter((r) => Number.isFinite(Number(r.irradianceWm2)))
+          .filter((r) => r.irradianceWm2 != null && Number.isFinite(Number(r.irradianceWm2)))
           .map((r) => ({ timestamp: Number(r.timestamp), time: r.time, value: Number(r.irradianceWm2) }));
         map.inmetAirTemp = (inmet.rows || [])
-          .filter((r) => Number.isFinite(Number(r.airTemperatureC)))
+          .filter((r) => r.airTemperatureC != null && Number.isFinite(Number(r.airTemperatureC)))
           .map((r) => ({ timestamp: Number(r.timestamp), time: r.time, value: Number(r.airTemperatureC) }));
         map.estimatedModulePower = (inmet.rows || [])
-          .filter((r) => Number.isFinite(Number(r.estimatedModulePowerKw)))
+          .filter((r) => r.estimatedModulePowerKw != null && Number.isFinite(Number(r.estimatedModulePowerKw)))
           .map((r) => ({ timestamp: Number(r.timestamp), time: r.time, value: Number(r.estimatedModulePowerKw) }));
+      } else {
+        setInmetInfo(null);
       }
 
       const calibrationFactor = energy.ok && Number.isFinite(Number(energy.correction?.factor))
@@ -611,7 +641,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
         }).filter(Boolean);
       }
 
-      setSeriesMap(map);
+      setRawSeriesMap(map);
       setEnergyCalibration(energy.ok ? energy : null);
       setLoadedDate(date);
       const warnings = [];
@@ -663,8 +693,9 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
   const corr = pearsonCorrelation(aPoints, bPoints);
   const aMeta = analysisMeta[compareA] || { label: compareA, unit: "" };
   const bMeta = analysisMeta[compareB] || { label: compareB, unit: "" };
-  const aEnergy = aMeta.kind === "power" ? analysisIntegrate(aPoints, compareA === "estimatedModulePower" ? 90 : 30) : null;
-  const bEnergy = bMeta.kind === "power" ? analysisIntegrate(bPoints, compareB === "estimatedModulePower" ? 90 : 30) : null;
+  const inmetHourlySum = (points) => points.reduce((sum, p) => sum + Number(p.value || 0), 0);
+  const aEnergy = aMeta.kind === "power" ? (compareA === "estimatedModulePower" ? inmetHourlySum(aPoints) : analysisIntegrate(aPoints, 30)) : null;
+  const bEnergy = bMeta.kind === "power" ? (compareB === "estimatedModulePower" ? inmetHourlySum(bPoints) : analysisIntegrate(bPoints, 30)) : null;
 
   const calibrationFactor = Number(energyCalibration?.correction?.factor || 1);
   const rawModuleEnergy = ["pv1Power","pv2Power","pv3Power","pv4Power"].map((key) => ({
@@ -677,6 +708,8 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
     energy: Number(energyCalibration?.totals?.[item.key] ?? (item.energy * calibrationFactor))
   }));
   const dcModulesTotal = moduleEnergy.reduce((s, x) => s + x.energy, 0);
+  const inmetEstimatedEnergyKwh = clipped("estimatedModulePower")
+    .reduce((sum, point) => sum + Number(point.value || 0), 0);
 
   const rawAcEnergy = analysisIntegrate(clipped("generationPower"), 30);
   const acEnergy = rawAcEnergy;
@@ -711,6 +744,49 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
         {" · "}Parcela do dia no recorte: <b style={{ color: theme.text }}>{energyCalibration.correction.selectedShareOfRawDay == null ? "-" : (Number(energyCalibration.correction.selectedShareOfRawDay) * 100).toFixed(1) + "%"}</b>
       </div>
     </div>}
+
+    <div style={{
+      border: "1px solid " + theme.border, borderRadius: 12, padding: 12,
+      background: "rgba(124,58,237,.07)", marginTop: 12
+    }}>
+      <div style={{ display: "flex", gap: 12, justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
+        <div>
+          <b style={{ fontSize: 12 }}>Referência INMET A514 · um módulo de 610 W</b>
+          <div style={{ marginTop: 4, color: theme.muted, fontSize: 10.5 }}>
+            Rendimento global ajustável (HSP × 0,610 kWp × rendimento).
+            A alteração modifica apenas a curva INMET.
+          </div>
+        </div>
+        <label style={{ fontSize: 11, display: "flex", alignItems: "center", gap: 7 }}>
+          Rendimento (0 a 1)
+          <input type="number" min="0" max="1" step="0.01"
+            aria-label="Rendimento global da referência INMET"
+            value={(inmetPerformancePct / 100).toFixed(2)}
+            onChange={(e) => {
+              const n = Number(e.target.value.replace(",", "."));
+              if (Number.isFinite(n)) setInmetPerformancePct(Math.min(100, Math.max(0, Math.round(n * 100))));
+            }}
+            style={{ ...inputStyle, width: 90 }}
+          />
+        </label>
+      </div>
+      <input type="range" min="40" max="100" step="1"
+        aria-label="Ajustar rendimento da referência INMET"
+        value={inmetPerformancePct}
+        onChange={(e) => setInmetPerformancePct(Number(e.target.value))}
+        style={{ width: "100%", accentColor: theme.primary, marginTop: 10 }}
+      />
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontSize: 10.5, color: theme.muted }}>
+        <span>{inmetPerformancePct}% · referência solar horizontal</span>
+        <span>
+          {inmetInfo
+            ? (inmetInfo.source === "historical_csv" ? "Histórico CSV" : "Consulta INMET") +
+              " · " + inmetInfo.radiationHours + " horas com radiação · " +
+              inmetInfo.temperatureHours + " horas com temperatura"
+            : "Dados INMET indisponíveis nesta data"}
+        </span>
+      </div>
+    </div>
 
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(230px,1fr))", gap: 10, marginTop: 12 }}>
       {analysisGroups.map((group) => <div key={group.title} style={{ border: "1px solid " + theme.border, borderRadius: 12, padding: 11, background: "rgba(255,255,255,.025)" }}>
@@ -751,6 +827,13 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
         <div style={{ fontSize: 18, fontWeight: 800, marginTop: 3 }}>{item.energy.toFixed(3)} kWh</div>
         <div style={{ color: theme.muted, fontSize: 10 }}>{dcModulesTotal > 0 ? ((item.energy / dcModulesTotal) * 100).toFixed(1) + "% da soma PV1–PV4" : "-"}</div>
       </div>)}
+      <div style={{ border: "1px solid " + theme.border, borderRadius: 10, padding: 10, background: "rgba(124,58,237,.08)" }}>
+        <div style={{ color: theme.muted, fontSize: 10 }}>Referência INMET · 610 W · {inmetPerformancePct}%</div>
+        <div style={{ fontSize: 18, fontWeight: 800, marginTop: 3 }}>
+          {inmetInfo && inmetInfo.radiationHours ? inmetEstimatedEnergyKwh.toFixed(3) + " kWh" : "Sem dados"}
+        </div>
+        <div style={{ color: theme.muted, fontSize: 10 }}>Energia estimada apenas nas horas com radiação disponível no recorte.</div>
+      </div>
       <div style={{ border: "1px solid " + theme.border, borderRadius: 10, padding: 10, background: "rgba(124,58,237,.08)" }}>
         <div style={{ color: theme.muted, fontSize: 10 }}>Energia CA integrada</div>
         <div style={{ fontSize: 18, fontWeight: 800, marginTop: 3 }}>{acEnergy.toFixed(3)} kWh</div>
