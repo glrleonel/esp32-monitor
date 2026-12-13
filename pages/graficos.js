@@ -279,6 +279,16 @@ function seriesStats(points) {
   };
 }
 
+function analysisIsHourlyInmet(key) {
+  return key === "estimatedModulePower" || key === "irradiance";
+}
+
+// A medição INMET é a média da hora que termina no horário informado.
+function inmetHourOverlap(p, startMinute, endMinute) {
+  const hourEnd = analysisTimeMinutes(p.time);
+  return Math.max(0, Math.min(endMinute, hourEnd) - Math.max(startMinute, hourEnd - 60));
+}
+
 function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode, date }) {
   const [hoverMinute, setHoverMinute] = useState(null);
   const svgRef = useRef(null);
@@ -291,7 +301,9 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
   const prepared = selected.map((key, index) => {
     const raw = (seriesMap[key] || []).filter((p) => {
       const min = analysisTimeMinutes(p.time);
-      return min >= start && min <= end && Number.isFinite(Number(p.value));
+      return (analysisIsHourlyInmet(key)
+        ? inmetHourOverlap(p, start, end) > 0
+        : min >= start && min <= end) && Number.isFinite(Number(p.value));
     });
     const values = raw.map((p) => Number(p.value));
     const max = values.length ? Math.max(...values.map((v) => Math.abs(v))) : 0;
@@ -358,10 +370,23 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
   }
 
   const range = Math.max(0.0001, globalMax - globalMin);
-  const x = (iso) => left + ((analysisTimeMinutes(iso) - start) / Math.max(1, end - start)) * plotWidth;
+  const xMinute = (minute) => left + ((minute - start) / Math.max(1, end - start)) * plotWidth;
+  const x = (iso) => xMinute(analysisTimeMinutes(iso));
   const y = (displayValue) => top + ((globalMax - displayValue) / range) * plotHeight;
 
   function pathFor(s) {
+    if (analysisIsHourlyInmet(s.key)) {
+      // Segmentos horizontais: a referência não é uma potência instantânea.
+      // Cada valor é válido na hora ANTERIOR ao horário da estação.
+      return s.points.map((p) => {
+        const endMinute = analysisTimeMinutes(p.time);
+        const from = Math.max(start, endMinute - 60);
+        const to = Math.min(end, endMinute);
+        if (to <= from) return "";
+        const display = scaleMode === "normalized" ? (Number(p.value) / s.scaleMax) * 100 : Number(p.value);
+        return "M " + xMinute(from) + " " + y(display) + " H " + xMinute(to);
+      }).join(" ");
+    }
     return s.points.map((p, i) => {
       const display = scaleMode === "normalized" ? (Number(p.value) / s.scaleMax) * 100 : Number(p.value);
       return (i ? "L " : "M ") + x(p.time) + " " + y(display);
@@ -376,6 +401,12 @@ function AnalysisLineChart({ seriesMap, selected, startTime, endTime, scaleMode,
   }
 
   function nearestPreparedPoint(series, targetMinute) {
+    if (analysisIsHourlyInmet(series.key)) {
+      return series.points.find((p) => {
+        const m = analysisTimeMinutes(p.time);
+        return targetMinute > m - 60 && targetMinute <= m;
+      }) || null;
+    }
     let best = null;
     let bestGap = Infinity;
     series.points.forEach((p) => {
@@ -696,7 +727,9 @@ function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
     const end = analysisTimeToMinutes(endTime);
     return (seriesMap[key] || []).filter((p) => {
       const min = analysisTimeMinutes(p.time);
-      return min >= start && min <= end;
+      return analysisIsHourlyInmet(key)
+        ? inmetHourOverlap(p, start, end) > 0
+        : min >= start && min <= end;
     });
   }
 
@@ -707,7 +740,10 @@ function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
   const corr = pearsonCorrelation(aPoints, bPoints);
   const aMeta = analysisMeta[compareA] || { label: compareA, unit: "" };
   const bMeta = analysisMeta[compareB] || { label: compareB, unit: "" };
-  const inmetHourlySum = (points) => points.reduce((sum, p) => sum + Number(p.value || 0), 0);
+  const inmetHourlySum = (points) => points.reduce((sum, p) =>
+    sum + Number(p.value || 0) * inmetHourOverlap(
+      p, analysisTimeToMinutes(startTime), analysisTimeToMinutes(endTime)
+    ) / 60, 0);
   const aEnergy = aMeta.kind === "power" ? (compareA === "estimatedModulePower" ? inmetHourlySum(aPoints) : analysisIntegrate(aPoints, 30)) : null;
   const bEnergy = bMeta.kind === "power" ? (compareB === "estimatedModulePower" ? inmetHourlySum(bPoints) : analysisIntegrate(bPoints, 30)) : null;
 
@@ -722,8 +758,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
     energy: Number(energyCalibration?.totals?.[item.key] ?? (item.energy * calibrationFactor))
   }));
   const dcModulesTotal = moduleEnergy.reduce((s, x) => s + x.energy, 0);
-  const inmetEstimatedEnergyKwh = clipped("estimatedModulePower")
-    .reduce((sum, point) => sum + Number(point.value || 0), 0);
+  const inmetEstimatedEnergyKwh = inmetHourlySum(clipped("estimatedModulePower"));
 
   const rawAcEnergy = analysisIntegrate(clipped("generationPower"), 30);
   const acEnergy = rawAcEnergy;
@@ -745,6 +780,17 @@ function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
     </div>
 
     <p style={{ color: loadedDate === date ? theme.muted : theme.warning, fontSize: 10, marginTop: 10 }}>{status}</p>
+
+    {energyCalibration?.correction &&
+      Number(energyCalibration.correction.officialDailyEnergyKWh) > 0 &&
+      Math.abs(Number(energyCalibration.correction.factor || 1) - 1) > 0.15 &&
+      <p style={{ color: theme.warning, fontSize: 11, margin: "8px 0", lineHeight: 1.5 }}>
+        Atenção: a soma integrada das potências brutas da FoxESS difere do contador oficial de energia.
+        Neste dia, a integral é {Number(energyCalibration.correction.rawFullDayModuleSumKWh).toFixed(3)} kWh,
+        enquanto o contador informa {Number(energyCalibration.correction.officialDailyEnergyKWh).toFixed(3)} kWh.
+        As curvas exibem potência bruta; os totais de energia dos módulos utilizam a correção diária.
+        Evite inferir energia acumulada apenas pela área das curvas sem investigar essa diferença.
+      </p>}
 
     {energyCalibration?.correction && <div style={{
       border: "1px solid " + theme.border, borderRadius: 11, padding: 10,
@@ -846,6 +892,7 @@ function IntegratedAnalysisPanel({ date, startTime, endTime, onSelectDate }) {
 
     <p style={{ margin: "8px 0 0", color: theme.muted, fontSize: 10.5 }}>
       Em valores reais, o eixo Y mostra a unidade física selecionada, como kW, V, A, Hz, °C, W/m² ou kWh. Para misturar grandezas de unidades diferentes no mesmo gráfico, use a escala normalizada.
+      A curva INMET representa a média de cada hora, em patamares; as curvas FoxESS são leituras instantâneas.
     </p>
 
     <div style={{ marginTop: 14 }}>
