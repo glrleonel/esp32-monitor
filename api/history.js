@@ -1112,6 +1112,92 @@ function inmetHistoricalEnergyRange(req, res) {
   });
 }
 
+
+async function handleFoxessEnergyAuditRange(req, res) {
+  const token = process.env.FOXESS_TOKEN;
+  const sn = process.env.FOXESS_DEVICE_SN;
+  if (!token || !sn) return res.status(500).json({ok:false,error:"FoxESS não configurado."});
+  const start = String(req.query.start || req.query.date || "");
+  const end = String(req.query.end || start);
+  const validDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+    Number.isFinite(Date.parse(d + "T00:00:00Z")) &&
+    new Date(d + "T00:00:00Z").toISOString().slice(0,10) === d;
+  if (!validDate(start) || !validDate(end) || end < start)
+    return res.status(400).json({ok:false,error:"Informe start e end válidos (AAAA-MM-DD)."});
+  const startMs = Date.parse(start + "T00:00:00Z");
+  const endMs = Date.parse(end + "T00:00:00Z");
+  const dayMs = 86400000;
+  if ((endMs-startMs)/dayMs > 370)
+    return res.status(400).json({ok:false,error:"Intervalo máximo de 371 dias."});
+  const requestedPageSize = Number(req.query.pageSize || 3);
+  const pageSize = Number.isFinite(requestedPageSize) ? Math.max(1,Math.min(7,Math.floor(requestedPageSize))) : 3;
+  const vars = ["pv1Power","pv2Power","pv3Power","pv4Power","pvPower",
+    "generationPower","PVEnergyTotal","generation","todayYield"];
+  const keys = vars.slice(0,4);
+  const data = [];
+  const now = Date.now();
+  let cursor = startMs;
+  for (; cursor <= endMs && data.length < pageSize; cursor += dayMs) {
+    const date = new Date(cursor).toISOString().slice(0,10);
+    const begin = localDateTimeMs(date,"00:00");
+    const requestedEnd = localDateTimeMs(date,"23:59");
+    const finish = Math.min(now,requestedEnd);
+    if (finish <= begin) { data.push({date,status:"future"}); continue; }
+    try {
+      const fox = await foxessPost("/op/v0/device/history/query",token,
+        {sn,variables:vars,begin,end:finish});
+      if (!fox.ok || (fox.data?.errno !== undefined && fox.data.errno !== 0)) {
+        data.push({date,status:"upstream_error",errno:fox.data?.errno??null,message:fox.data?.msg??null});
+        continue;
+      }
+      const series = normalizeFoxHistory(fox.data?.result??null).series;
+      const integrated = (key) => {
+        const points = series[key]?.points || [];
+        const result = integrateSeriesWindow(points,begin,finish,30);
+        const unit = series[key]?.unit || null;
+        return {energy:result.coveredMinutes>0 && unit==="kW" ? result.energy : null,
+          coveredMinutes:result.coveredMinutes,count:points.length,unit};
+      };
+      const modules = Object.fromEntries(keys.map(k=>[k,integrated(k)]));
+      const cc = keys.every(k=>modules[k].energy!==null) ?
+        keys.reduce((s,k)=>s+modules[k].energy,0) : null;
+      const ac = integrated("generationPower");
+      const totalCc = integrated("pvPower");
+      const counter = (key) => {
+        const p = series[key]?.points || [];
+        return series[key]?.unit==="kWh" ? cumulativeDelta(p) : null;
+      };
+      const generation = counter("generation");
+      const pvCounter = counter("PVEnergyTotal");
+      const yields = series.todayYield?.points || [];
+      const todayYieldLast = yields.length ? yields[yields.length-1].value : null;
+      const nonnegative = (v)=>Number.isFinite(v)&&v>=0;
+      const source = nonnegative(generation) ? "generation" :
+        nonnegative(pvCounter) ? "PVEnergyTotal" :
+        nonnegative(todayYieldLast) ? "todayYield" : null;
+      const used = source==="generation"?generation:source==="PVEnergyTotal"?pvCounter:
+        source==="todayYield"?todayYieldLast:null;
+      data.push({date,status:finish<requestedEnd?"partial_day":cc===null||ac.energy===null?"incomplete":"ok",
+        integralCcKWh:cc,integralCaKWh:ac.energy,integralPvPowerKWh:totalCc.energy,
+        counterUsed:source,counterKWh:used,factor:used!==null&&cc>0?used/cc:null,
+        caToCc:ac.energy!==null&&cc>0?ac.energy/cc:null,
+        counterToCa:used!==null&&ac.energy>0?used/ac.energy:null,
+        generationCounterDeltaKWh:generation,pvCounterDeltaKWh:pvCounter,
+        todayYieldLast,todayYieldUnit:series.todayYield?.unit||null,
+        modules,ca:ac,totalCc,
+        warnings:[...(source==="todayYield"?["todayYield fallback; unit/semantics not validated"]:[]),
+          ...(generation!==null&&generation<0||pvCounter!==null&&pvCounter<0?["negative counter delta"]:[])]
+      });
+    } catch(error) {
+      data.push({date,status:"error",message:String(error.message||error)});
+    }
+  }
+  return res.status(200).json({ok:true,start,end,pageSize,timezone:"America/Sao_Paulo",
+    nextStart:cursor<=endMs?new Date(cursor).toISOString().slice(0,10):null,
+    method:"trapezoidal integration; maximum gap 30 min; generation counter / sum of raw module integrals",
+    data});
+}
+
 module.exports = async function handler(req, res) {
   try {
     const source = req.query.source || "temperatures";
@@ -1121,6 +1207,9 @@ module.exports = async function handler(req, res) {
     }
     if (source === "foxess-history") {
       return await handleFoxessHistory(req, res);
+    }
+    if (source === "foxess-energy-audit-range") {
+      return await handleFoxessEnergyAuditRange(req, res);
     }
     if (source === "foxess-energy-day") {
       return await handleFoxessEnergyDay(req, res);
