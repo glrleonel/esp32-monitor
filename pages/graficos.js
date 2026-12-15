@@ -614,19 +614,12 @@ function IntegratedAnalysisPanel({ date, startTime, endTime }) {
       }
 
       if (inmet.ok) {
-        setInmetInfo({
-          source: inmet.source || "api",
-          temperatureHours: (inmet.rows || []).filter((r) => r.airTemperatureC != null).length,
-          radiationHours: (inmet.rows || []).filter((r) => r.irradianceWm2 != null).length,
-        });
         map.irradiance = (inmet.rows || [])
           .filter((r) => r.irradianceWm2 != null && Number.isFinite(Number(r.irradianceWm2)))
           .map((r) => ({ timestamp: Number(r.timestamp), time: r.time, value: Number(r.irradianceWm2) }));
         map.inmetAirTemp = (inmet.rows || [])
           .filter((r) => r.airTemperatureC != null && Number.isFinite(Number(r.airTemperatureC)))
           .map((r) => ({ timestamp: Number(r.timestamp), time: r.time, value: Number(r.airTemperatureC) }));
-      } else {
-        setInmetInfo(null);
       }
 
       const calibrationFactor = energy.ok && Number.isFinite(Number(energy.correction?.factor))
